@@ -55,7 +55,7 @@ done
 # The environment fw_setenv is about to write must already be reachable: if the
 # device /etc/fw_env.config names does not exist, the slot could end up flashed
 # with no way left to point U-Boot at it.
-ENV_DEV=$(sed -n 's#^\(/dev/ubi[0-9]*_[0-9]*\).*#\1#p' /etc/fw_env.config 2>/dev/null | head -n 1)
+ENV_DEV=$(sed -n 's#^[[:space:]]*\(/dev/ubi[0-9]*_[0-9]*\).*#\1#p' /etc/fw_env.config 2>/dev/null | head -n 1)
 if [ -n "$ENV_DEV" ] && [ ! -e "$ENV_DEV" ]; then
   echo "[-] /etc/fw_env.config names $ENV_DEV, which does not exist here"
   echo "[-] the U-Boot environment cannot be written; nothing was flashed"

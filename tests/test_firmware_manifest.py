@@ -719,5 +719,140 @@ class FlashScriptTest(unittest.TestCase):
         self.assertEqual(offenders, [], "non-ASCII bytes break a BOM-less .ps1 on Windows PowerShell 5.1")
 
 
+class OnRouterGuardBehaviorTest(unittest.TestCase):
+    """The guards must stop a flash, not just appear in the text.
+
+    Each on-router script runs against a simulated unit: /proc, /sys, /etc and
+    /dev are sandbox directories, every command the script calls is a stub
+    that logs the call, and the absolute paths in the script are rewritten
+    into the sandbox first.
+    """
+
+    @unittest.skipIf(os.name == "nt", "executes the on-router scripts through sh")
+    def _simulate(self, name, *, attached, env_exists, bootcmd, active="rootfs"):
+        root = pathlib.Path(tempfile.mkdtemp())
+        try:
+            bin_dir = root / "bin"
+            for sub in ("bin", "etc", "proc", "tmp", "dev"):
+                (root / sub).mkdir()
+            (root / "sys" / "class" / "ubi").mkdir(parents=True)
+
+            if name == "6j11.sh":
+                idle = "rootfs_1" if active == "rootfs" else "rootfs"
+                target = "23" if idle == "rootfs_1" else "24"
+                mtd = ('mtd23: 05000000 00020000 "rootfs_1"\n'
+                       'mtd24: 0c000000 00020000 "rootfs"\n')
+                (root / "proc" / "cmdline").write_text(f"ubi.mtd={active}\n")
+                written = (f"ubi detach; ubi part {idle}; "
+                           "ubi read 0x46000000 kernel; bootm 0x46000000")
+                mtd_dir = root / "sys" / "class" / "mtd" / f"mtd{target}"
+                mtd_dir.mkdir(parents=True)
+                (mtd_dir / "offset").write_text("0x1700000\n")
+                (mtd_dir / "size").write_text("0x5000000\n")
+            else:
+                target = "6"
+                mtd = ('mtd5: 08c00000 00020000 "ubi"\n'
+                       'mtd6: 05a00000 00020000 "ubi2"\n')
+                written = ("ubi detach; ubi part ubi2; ubi read 46000000 kernel; "
+                           "fdt addr $(fdtcontroladdr); fdt rm /signature; "
+                           "bootm 0x46000000")
+            (root / "proc" / "mtd").write_text(mtd)
+
+            if attached:
+                ubi_dir = root / "sys" / "class" / "ubi" / "ubi0"
+                ubi_dir.mkdir()
+                (ubi_dir / "mtd_num").write_text(f"{target}\n")
+
+            # indented on purpose: the extraction must tolerate leading blanks
+            (root / "etc" / "fw_env.config").write_text(
+                f"  {root}/dev/ubi5_0 0x0 0x20000\n")
+            if env_exists:
+                (root / "dev" / "ubi5_0").write_text("")
+
+            (root / "tmp" / "jidu-factory.ubi").write_bytes(b"image")
+
+            for cmd in ("ubidetach", "ubiformat", "fw_setenv", "sync", "sleep", "reboot"):
+                (bin_dir / cmd).write_text(f'#!/bin/sh\necho "{cmd} $*" >> "$LOG"\nexit 0\n')
+                os.chmod(bin_dir / cmd, 0o755)
+            (bin_dir / "fw_printenv").write_text(
+                '#!/bin/sh\necho "fw_printenv $*" >> "$LOG"\n'
+                "if [ -n \"$BOOTCMD\" ]; then printf 'bootcmd=%s\\n' \"$BOOTCMD\"; exit 0; fi\n"
+                "exit 1\n")
+            os.chmod(bin_dir / "fw_printenv", 0o755)
+
+            body = (ROOT / "firmware" / "onrouter" / name).read_text()
+            for old, new in (("/proc/cmdline", f"{root}/proc/cmdline"),
+                             ("/proc/mtd", f"{root}/proc/mtd"),
+                             ("/sys/class/ubi", f"{root}/sys/class/ubi"),
+                             ("/sys/class/mtd", f"{root}/sys/class/mtd"),
+                             ("/etc/fw_env.config", f"{root}/etc/fw_env.config"),
+                             ("/tmp/jidu-factory.ubi", f"{root}/tmp/jidu-factory.ubi"),
+                             ("/dev/ubi", f"{root}/dev/ubi")):
+                body = body.replace(old, new)
+            script = root / "script.sh"
+            script.write_text(body)
+
+            log = root / "calls"
+            env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                       LOG=str(log),
+                       BOOTCMD=written if bootcmd == "written" else (bootcmd or ""))
+            result = subprocess.run(["sh", str(script)], env=env,
+                                    text=True, capture_output=True, timeout=60)
+            calls = log.read_text() if log.exists() else ""
+            return result.returncode, result.stdout + result.stderr, calls
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_attached_target_refuses_before_formatting(self):
+        for name in ("6101.sh", "6j01.sh", "6j11.sh"):
+            with self.subTest(script=name):
+                rc, out, calls = self._simulate(name, attached=True,
+                                                env_exists=True, bootcmd="written")
+                self.assertNotEqual(rc, 0)
+                self.assertIn("not an idle slot", out)
+                self.assertNotIn("ubiformat", calls)
+
+    def test_missing_environment_device_refuses_before_formatting(self):
+        for name in ("6101.sh", "6j01.sh", "6j11.sh"):
+            with self.subTest(script=name):
+                rc, out, calls = self._simulate(name, attached=False,
+                                                env_exists=False, bootcmd="written")
+                self.assertNotEqual(rc, 0)
+                self.assertIn("cannot be written", out)
+                self.assertNotIn("ubiformat", calls)
+
+    def test_unread_bootcmd_prevents_the_reboot(self):
+        for name in ("6101.sh", "6j01.sh", "6j11.sh"):
+            with self.subTest(script=name):
+                rc, out, calls = self._simulate(name, attached=False,
+                                                env_exists=True, bootcmd=None)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("not rebooting", out)
+                self.assertIn("ubiformat", calls)
+                self.assertNotIn("reboot", calls)
+
+    def test_healthy_unit_flashes_and_reboots(self):
+        for name in ("6101.sh", "6j01.sh", "6j11.sh"):
+            with self.subTest(script=name):
+                rc, out, calls = self._simulate(name, attached=False,
+                                                env_exists=True, bootcmd="written")
+                self.assertEqual(rc, 0, out)
+                self.assertIn("ubiformat", calls)
+                self.assertIn("fw_setenv", calls)
+                self.assertIn("reboot", calls)
+
+    def test_6j11_readback_rejects_a_longer_slot_name(self):
+        """A stale bootcmd naming rootfs_1 must not pass as a prefix of rootfs."""
+        rc, out, calls = self._simulate("6j11.sh", attached=False, env_exists=True,
+                                        bootcmd=("ubi detach; ubi part rootfs_1; "
+                                                 "ubi read 0x46000000 kernel; "
+                                                 "bootm 0x46000000"),
+                                        active="rootfs_1")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("not rebooting", out)
+        self.assertIn("ubiformat", calls)
+        self.assertNotIn("reboot", calls)
+
+
 if __name__ == "__main__":
     unittest.main()

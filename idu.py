@@ -1556,12 +1556,19 @@ def backup(shell: Shell, outdir: str, include_full_chip: bool = False) -> str:
     # The live interface MACs are the only usable MAC source on batches whose
     # u-boot-env has no mac= entry (the Dec 2024 6101 batch): their MFG is not
     # readable as text and Factory holds only the MediaTek placeholder. Capture
-    # them while stock still runs, so they can be restored after a flash.
-    with open(os.path.join(root, "macs.txt"), "w") as handle:
-        handle.write("# live interface MACs, read from the running stock firmware\n")
-        handle.write(shell.run(
-            "for i in /sys/class/net/*; do echo \"$(basename \"$i\") $(cat \"$i/address\")\"; done",
-            check=False))
+    # them while stock still runs, so they can be restored after a flash. Write
+    # the snapshot only when the capture returned real MAC lines, so a failed
+    # read never replaces a good snapshot from an earlier run.
+    mac_capture = shell.run(
+        "for i in /sys/class/net/*; do echo \"$(basename \"$i\") $(cat \"$i/address\")\"; done",
+        check=False)
+    if re.search(r"(?im)^\S+ ([0-9a-f]{2}:){5}[0-9a-f]{2}\s*$", mac_capture):
+        with open(os.path.join(root, "macs.txt"), "w") as handle:
+            handle.write("# live interface MACs, read from the running stock firmware\n")
+            handle.write(mac_capture)
+    else:
+        print("[!] could not read the live interface MACs - on a batch with no "
+              "mac= in u-boot-env, this backup then holds no MAC record")
     if slots or not factory.get("WiFi-SSID"):
         print("[!] MFG layout: positional table, not KEY=VALUE — "
               f"named what could be identified, kept {len(slots)} slot(s) as-is")
