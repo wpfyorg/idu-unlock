@@ -337,6 +337,36 @@ recovery path.
 </details>
 
 <details>
+<summary><strong><code>fw_setenv</code> fails: <code>Cannot open /dev/ubi0_6</code></strong></summary>
+
+The U-Boot environment on that unit lives in a UBI volume inside the slot the
+flasher was writing — `/etc/fw_env.config` names it. Detaching and formatting
+the slot removed the volume, so the environment could no longer be written; on
+such a unit the target slot was not idle at all.
+
+The on-router scripts now refuse before writing anything when the target
+partition is attached to UBI, or when the environment device named in
+`/etc/fw_env.config` does not exist.
+
+If this already happened with an older build: the factory image is in the
+slot, but U-Boot was never pointed at it. Boot the factory image from the
+U-Boot prompt (the UART steps in the model page), then install the sysupgrade.
+Do not re-run the flasher until `fw_printenv` answers on the unit again.
+
+</details>
+
+<details>
+<summary><strong>OpenWrt picks a new random MAC on every boot</strong></summary>
+
+The Dec 2024 JIDU6101 batch has no `mac=` entry in `u-boot-env`, so OpenWrt's
+board setup finds no label MAC and generates a fresh one each boot. Set the
+MACs from the unit's label once — see *Random MAC addresses after flashing* in
+the [JIDU6101 page](models/JIDU6101.md). A backup made before the flash keeps
+the MACs stock was running in `macs.txt`.
+
+</details>
+
+<details>
 <summary><strong>Backup folder is very large</strong></summary>
 
 Expected. Every partition is imaged; `mtd5` and `mtd6` alone are roughly 140 MB and

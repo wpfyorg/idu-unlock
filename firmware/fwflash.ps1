@@ -366,7 +366,7 @@ try {
     $rc = Invoke-Ssh $stockOpts "root@$Router" 'sh /tmp/jidu-flash.sh'
     # 255 means the unit dropped the connection as it rebooted, which is expected.
     if (-not $DryRun -and $rc -ne 0 -and $rc -ne 255 -and $rc -ne 246) {
-        Die "the slot was not written (exit $rc); the unit is still on stock firmware"
+        Die "the on-router script stopped before the reboot (exit $rc); the slot write may or may not have completed - read its output above before retrying"
     }
 
     if ($DryRun) {

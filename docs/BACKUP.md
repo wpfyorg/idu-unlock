@@ -17,6 +17,7 @@ AirFiber-XXXXXX/
 ├── partitions.txt         cat /proc/mtd
 ├── uboot_env.txt          fw_printenv, both environments
 ├── factory_env.txt        the raw MFG key=value block
+├── macs.txt               live interface MACs, read from running stock
 └── backup/
     ├── mtd1_BL2.bin
     ├── mtd2_u-boot-env.bin
@@ -37,6 +38,7 @@ That covers:
 - u-boot environment
 - u-boot credentials
 - serial / MAC information
+- the live interface MACs, which survive nowhere else on some 6101 batches
 
 `mtd0` (the whole SPI chip) is skipped by default because it is large and mostly a
 superset of the rest; pass `--full-chip` to include it.

@@ -449,7 +449,7 @@ run_must "uploading the on-router script" \
 
 say "writing the idle UBI slot (the unit reboots itself)"
 run_until_reboot "the on-router script" "${SSH[@]}" 'sh /tmp/jidu-flash.sh' \
-  || die "the slot was not written; the unit is still on stock firmware"
+  || die "the on-router script stopped before the reboot; the slot write may or may not have completed - read its output above before retrying"
 
 if [ "$DRY_RUN" = 1 ]; then
   say "would wait for OpenWrt on $OPENWRT"
