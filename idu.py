@@ -1553,6 +1553,15 @@ def backup(shell: Shell, outdir: str, include_full_chip: bool = False) -> str:
                      + shell.run("fw_printenv -c /etc/jio.config 2>&1", check=False))
     with open(os.path.join(root, "factory_env.txt"), "w") as handle:
         handle.write(shell.run("strings /dev/mtd7 2>/dev/null", check=False))
+    # The live interface MACs are the only usable MAC source on batches whose
+    # u-boot-env has no mac= entry (the Dec 2024 6101 batch): their MFG is not
+    # readable as text and Factory holds only the MediaTek placeholder. Capture
+    # them while stock still runs, so they can be restored after a flash.
+    with open(os.path.join(root, "macs.txt"), "w") as handle:
+        handle.write("# live interface MACs, read from the running stock firmware\n")
+        handle.write(shell.run(
+            "for i in /sys/class/net/*; do echo \"$(basename \"$i\") $(cat \"$i/address\")\"; done",
+            check=False))
     if slots or not factory.get("WiFi-SSID"):
         print("[!] MFG layout: positional table, not KEY=VALUE — "
               f"named what could be identified, kept {len(slots)} slot(s) as-is")
