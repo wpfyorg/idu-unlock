@@ -356,6 +356,17 @@ Do not re-run the flasher until `fw_printenv` answers on the unit again.
 </details>
 
 <details>
+<summary><strong>OpenWrt picks a new random MAC on every boot</strong></summary>
+
+The Dec 2024 JIDU6101 batch has no `mac=` entry in `u-boot-env`, so OpenWrt's
+board setup finds no label MAC and generates a fresh one each boot. Set the
+MACs from the unit's label once — see *Random MAC addresses after flashing* in
+the [JIDU6101 page](models/JIDU6101.md). A backup made before the flash keeps
+the MACs stock was running in `macs.txt`.
+
+</details>
+
+<details>
 <summary><strong>Backup folder is very large</strong></summary>
 
 Expected. Every partition is imaged; `mtd5` and `mtd6` alone are roughly 140 MB and
