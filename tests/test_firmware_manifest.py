@@ -239,6 +239,15 @@ class FlashScriptTest(unittest.TestCase):
                 # a failed ubiformat must not be followed by fw_setenv + reboot
                 self.assertIn("set -e", body)
                 self.assertLess(body.index("set -e"), body.index("\nubiformat "))
+                # an attached target is not an idle slot: refuse before writing
+                # (issue #25: the detach removed /dev/ubi0_6, the env volume)
+                self.assertIn("/sys/class/ubi/ubi*/mtd_num", body)
+                self.assertLess(body.index("/sys/class/ubi/ubi*/mtd_num"),
+                                body.index("\nubiformat "))
+                # the environment fw_setenv needs must exist before any write
+                self.assertIn("/etc/fw_env.config", body)
+                # and the bootcmd write must be read back before rebooting
+                self.assertIn("fw_printenv bootcmd", body)
 
     def test_onrouter_scripts_use_the_exact_uploaded_image(self):
         """A glob over /tmp can pick another model's factory image."""

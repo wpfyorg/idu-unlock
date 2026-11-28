@@ -48,6 +48,31 @@ OFF=$(printf "0x%x" "$(cat /sys/class/mtd/$DEV/offset)")
 SIZ=$(printf "0x%x" "$(cat /sys/class/mtd/$DEV/size)")
 echo "[+] offset: $OFF, size: $SIZ"
 
+# An idle slot is never attached. If UBI is holding the target partition, this
+# unit either boots from it or keeps its environment in it - on one reported
+# unit the detach below removed /dev/ubi0_6, the volume /etc/fw_env.config
+# names, and the environment could no longer be written at all. Refuse instead
+# of overwriting whatever is using the partition.
+for n in /sys/class/ubi/ubi*/mtd_num; do
+  [ -e "$n" ] || continue
+  if [ "$(cat "$n")" = "$NUM" ]; then
+    echo "[-] $DEV is attached as $(basename "${n%/mtd_num}") - not an idle slot"
+    echo "[-] refusing to write. Please report the output of these:"
+    echo "    cat /proc/mtd; fw_printenv; ubinfo -a; cat /etc/fw_env.config"
+    exit 1
+  fi
+done
+
+# The environment fw_setenv is about to write must already be reachable: if the
+# device /etc/fw_env.config names does not exist, the slot could end up flashed
+# with no way left to point U-Boot at it.
+ENV_DEV=$(sed -n 's#^\(/dev/ubi[0-9]*_[0-9]*\).*#\1#p' /etc/fw_env.config 2>/dev/null | head -n 1)
+if [ -n "$ENV_DEV" ] && [ ! -e "$ENV_DEV" ]; then
+  echo "[-] /etc/fw_env.config names $ENV_DEV, which does not exist here"
+  echo "[-] the U-Boot environment cannot be written; nothing was flashed"
+  exit 1
+fi
+
 echo "[+] formatting and flashing $FACTORY to /dev/$DEV"
 ubidetach -m "$NUM" 2>/dev/null || true
 ubiformat "/dev/$DEV" -y -f "$FACTORY"
@@ -56,6 +81,11 @@ echo "[+] updating the U-Boot environment"
 fw_setenv mtdids 'nand0=nand0'
 fw_setenv mtdparts "mtdparts=nand0:${SIZ}@${OFF}(${IDLE})"
 fw_setenv bootcmd "ubi detach; ubi part ${IDLE}; ubi read 0x46000000 kernel; bootm 0x46000000"
+
+fw_printenv bootcmd 2>/dev/null | grep -q "^bootcmd=.*ubi part ${IDLE}" || {
+  echo "[-] bootcmd was not stored; not rebooting"
+  exit 1
+}
 
 echo "[+] success, rebooting in 3 seconds"
 sleep 3
