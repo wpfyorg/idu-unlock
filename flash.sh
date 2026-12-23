@@ -217,6 +217,100 @@ stock_ssh_probe() {
   return 1
 }
 
+# Active wired interfaces and a DHCP refresh for them: after the unit has
+# rebooted into OpenWrt its DHCP server is on 192.168.1.0/24, but the host can
+# keep its old 192.168.31.x lease and never renumber by itself.
+wired_active_ifaces() {
+  if command -v networksetup >/dev/null 2>&1; then
+    networksetup -listallhardwareports 2>/dev/null | awk '
+      /^Hardware Port:/ { port = substr($0, 16) }
+      /^Device:/ {
+        if (tolower(port) ~ /wi-?fi|airport|bluetooth|thunderbolt bridge/) next
+        print $2
+      }' | while read -r d; do
+        ifconfig "$d" 2>/dev/null | grep 'status: active' >/dev/null && echo "$d"
+      done
+  else
+    for i in /sys/class/net/*; do
+      [ -d "$i/wireless" ] && continue
+      [ "$(cat "$i/operstate" 2>/dev/null)" = "up" ] || continue
+      basename "$i"
+    done
+  fi
+}
+
+owrt_has_addr() {
+  ifconfig "$1" 2>/dev/null | grep -E 'inet 192\.168\.1\.' >/dev/null 2>&1 && return 0
+  ip -4 -o addr show "$1" 2>/dev/null | grep -E '192\.168\.1\.' >/dev/null 2>&1
+}
+
+refresh_dhcp_one() {
+  local d="$1"
+  if command -v ipconfig >/dev/null 2>&1; then
+    ipconfig set "$d" DHCP >/dev/null 2>&1
+  elif command -v dhclient >/dev/null 2>&1; then
+    dhclient "$d" >/dev/null 2>&1
+  fi
+}
+
+add_owrt_static() {
+  local d="$1"
+  if command -v networksetup >/dev/null 2>&1; then
+    ifconfig "$d" alias 192.168.1.2 255.255.255.0 >/dev/null 2>&1
+  else
+    ip addr add 192.168.1.2/24 dev "$d" >/dev/null 2>&1
+  fi
+}
+
+refresh_wired_dhcp() {
+  local d
+  for d in $(wired_active_ifaces); do refresh_dhcp_one "$d"; done
+  sleep 2
+}
+
+# A previous attempt can stop after the unit has already rebooted into the
+# OpenWrt initramfs (192.168.1.1) while the stock SSH is gone. Detect that so
+# `flash` resumes at the sysupgrade step instead of trying to unlock a unit
+# that no longer answers on the stock address. Sets OWRT_BOARD_MODEL/OWRT_IFACE.
+OWRT_BOARD_MODEL=""
+OWRT_IFACE=""
+openwrt_initramfs_probe() {
+  local json board rootfs iface bind
+  OWRT_BOARD_MODEL=""
+  OWRT_IFACE=""
+  for iface in $(wired_active_ifaces) none; do
+    bind=()
+    if [ "$iface" != none ]; then
+      # OpenWrt at 192.168.1.1 can easily sit behind another interface (a home
+      # router on Wi-Fi is also 192.168.1.1). Give this wired link an address
+      # on that subnet and bind the probe to it.
+      if ! owrt_has_addr "$iface"; then
+        refresh_dhcp_one "$iface"; sleep 2
+        owrt_has_addr "$iface" || add_owrt_static "$iface" || true
+      fi
+      if ssh -o "BindInterface=$iface" -G 127.0.0.1 >/dev/null 2>&1; then
+        bind=(-o "BindInterface=$iface")
+      fi
+    fi
+    json="$(ssh "${bind[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ConnectTimeout=6 -o BatchMode=yes -o LogLevel=ERROR \
+              root@192.168.1.1 'ubus call system board' 2>/dev/null)" || continue
+    [ -n "$json" ] || continue
+    board="$(printf '%s\n' "$json" | sed -n 's/.*"board_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+    rootfs="$(printf '%s\n' "$json" | sed -n 's/.*"rootfs_type": *"\([^"]*\)".*/\1/p' | head -n1)"
+    case "$rootfs" in initramfs|tmpfs) ;; *) continue ;; esac
+    case "$board" in
+      jiorouter,ax6000-jidu6101) OWRT_BOARD_MODEL=JIDU6101 ;;
+      jiorouter,ax6000-jidu6j01) OWRT_BOARD_MODEL=JIDU6J01 ;;
+      jiorouter,ax6000-jidu6j11) OWRT_BOARD_MODEL=JIDU6J11 ;;
+      *) continue ;;
+    esac
+    OWRT_IFACE="$iface"
+    return 0
+  done
+  return 1
+}
+
 describe() {
   have_password
   say "Connecting to ${ROUTER#*//}"
@@ -322,6 +416,16 @@ case "$CMD" in
       firmware_model >/dev/null || exit 1
       SSH_ONLY=1
       idu backup --outdir "$PWD" || exit 1
+      run_firmware flash || exit 1
+      exit 0
+    fi
+    # Already in the temporary OpenWrt from an interrupted earlier run?
+    # Continue with the permanent install instead of failing to unlock stock.
+    refresh_wired_dhcp
+    if openwrt_initramfs_probe; then
+      DETECTED_MODEL="$OWRT_BOARD_MODEL"
+      say "the unit is already in the OpenWrt initramfs at 192.168.1.1 - continuing with the install"
+      firmware_model >/dev/null || exit 1
       run_firmware flash || exit 1
       exit 0
     fi

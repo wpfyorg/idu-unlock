@@ -1563,11 +1563,23 @@ def backup(shell: Shell, outdir: str, include_full_chip: bool = False) -> str:
             print(f"    {part.name} skipped (pass --full-chip to include)")
             continue
         target = os.path.join(images, part.filename)
-        print(f"    {part.name:<14} {human_size(part.size)}")
+        print(f"    {part.name:<14} {human_size(part.size)}", flush=True)
         if part.device == mfg.device:
             os.replace(staged, target)          # already fetched, just file it
             continue
-        shell.fetch(f"/dev/{part.device}", target)
+        try:
+            shell.fetch(f"/dev/{part.device}", target)
+        except IduError as problem:
+            # A mounted/attached partition (e.g. rootfs_data, the live overlay)
+            # answers EBUSY to a raw mtd read. Keep backing up the rest instead
+            # of aborting the whole backup; the calibration/MAC partitions are
+            # what cannot be recreated.
+            if os.path.exists(target):
+                os.remove(target)
+            if "busy" in str(problem).lower():
+                print(f"    {part.name:<14} skipped (in use / busy — mounted overlay)")
+                continue
+            raise
     print(f"[+] Backup saved: {root}")
     return root
 

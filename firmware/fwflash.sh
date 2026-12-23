@@ -263,7 +263,7 @@ else
   OWRT_KNOWN_HOSTS="$(mktemp "${TMPDIR:-/tmp}/jidu-kh.XXXXXX")" || die "cannot create a temp file"
   FINAL_KNOWN_HOSTS="$(mktemp "${TMPDIR:-/tmp}/jidu-final-kh.XXXXXX")" || die "cannot create a temp file"
   SSH_ERR="$(mktemp "${TMPDIR:-/tmp}/jidu-err.XXXXXX")" || die "cannot create a temp file"
-  trap 'rm -f "$STOCK_KNOWN_HOSTS" "$OWRT_KNOWN_HOSTS" "$FINAL_KNOWN_HOSTS" "$SSH_ERR"' EXIT
+  trap 'rm -f "$STOCK_KNOWN_HOSTS" "$OWRT_KNOWN_HOSTS" "$FINAL_KNOWN_HOSTS" "$SSH_ERR"; drop_openwrt_static "${LINK_IFACE:-}"' EXIT
 fi
 
 SSH=(ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$STOCK_KNOWN_HOSTS" \
@@ -302,6 +302,7 @@ note_stock_link() {
   LINK_IFACE="$(route -n get "$STOCK" 2>/dev/null | awk '/interface:/{print $2}')"   # macOS
   [ -n "$LINK_IFACE" ] || LINK_IFACE="$(ip route get "$STOCK" 2>/dev/null \
                               | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
+  bind_openwrt_iface "$LINK_IFACE"
 }
 
 stock_link() {
@@ -316,6 +317,91 @@ stock_link() {
   # means the unit has renumbered. A single non-matching address still fails.
   printf '%s\n' "${addr:-}" | grep -Eq '^192\.168\.1\.' && return 0
   return 1
+}
+
+# Bind the OpenWrt-side ssh/scp to the interface that carried the stock
+# connection when the local ssh supports it: 192.168.1.1 is a very common LAN
+# address and some other device may sit there on a different interface.
+bind_openwrt_iface() {
+  local iface="$1" n
+  [ -n "$iface" ] || return 0
+  [ "${OWRT_BOUND:-0}" = 1 ] && return 0
+  ssh -o "BindInterface=$iface" -G 127.0.0.1 >/dev/null 2>&1 || return 0
+  # insert before the host argument (the last element of the ssh arrays)
+  n=${#SSH_NEW[@]}
+  SSH_NEW=("${SSH_NEW[@]:0:n-1}" -o "BindInterface=$iface" "${SSH_NEW[@]:n-1}")
+  n=${#SSH_FINAL[@]}
+  SSH_FINAL=("${SSH_FINAL[@]:0:n-1}" -o "BindInterface=$iface" "${SSH_FINAL[@]:n-1}")
+  SCP_NEW+=(-o "BindInterface=$iface")
+  OWRT_BOUND=1
+}
+
+# Ask the host to re-run DHCP on an interface.
+refresh_dhcp() {
+  local iface="$1"
+  [ -n "$iface" ] || return 0
+  case "$(uname -s)" in
+    Darwin)
+      command -v ipconfig >/dev/null 2>&1 && ipconfig set "$iface" DHCP >/dev/null 2>&1
+      ;;
+    Linux)
+      if command -v dhclient >/dev/null 2>&1; then
+        dhclient -r "$iface" >/dev/null 2>&1; dhclient "$iface" >/dev/null 2>&1
+      elif command -v udhcpc >/dev/null 2>&1; then
+        udhcpc -i "$iface" -n -q -t 2 >/dev/null 2>&1
+      elif command -v networkctl >/dev/null 2>&1; then
+        networkctl renew "$iface" >/dev/null 2>&1
+      fi
+      ;;
+  esac
+}
+
+# Put a static OpenWrt-subnet address on the link for when the host holds on to
+# its old stock-subnet lease and never renumbers by itself.
+STATIC_ALIAS=0
+add_openwrt_static() {
+  local iface="$1"
+  [ -n "$iface" ] || return 1
+  case "$(uname -s)" in
+    Darwin) ifconfig "$iface" alias 192.168.1.2 255.255.255.0 >/dev/null 2>&1 || return 1 ;;
+    Linux)  ip addr add 192.168.1.2/24 dev "$iface" >/dev/null 2>&1 || return 1 ;;
+  esac
+  STATIC_ALIAS=1
+  return 0
+}
+
+drop_openwrt_static() {
+  local iface="$1"
+  [ "$STATIC_ALIAS" = 1 ] || return 0
+  case "$(uname -s)" in
+    Darwin) ifconfig "$iface" -alias 192.168.1.2 >/dev/null 2>&1 ;;
+    Linux)  ip addr del 192.168.1.2/24 dev "$iface" >/dev/null 2>&1 ;;
+  esac
+  STATIC_ALIAS=0
+}
+
+# Called once per wait-loop tick before the unit answers. The host interface
+# was on the stock subnet (192.168.31.0/24); when the unit reboots into OpenWrt
+# its DHCP server is on 192.168.1.0/24, but a host can keep its old lease for
+# hours and never renumber. Re-request DHCP every ~20 s, and also put a static
+# address on the link so the unit is reachable even without DHCP.
+nudge_openwrt_link() {
+  local attempt="$1"
+  [ -n "$LINK_IFACE" ] || return 0
+  [ $((attempt % 4)) = 1 ] && refresh_dhcp "$LINK_IFACE"
+  [ $((attempt % 4)) = 3 ] && add_openwrt_static "$LINK_IFACE"
+  return 0
+}
+
+# Did the unit fall back to stock firmware after the reboot? That looks like
+# "still on 192.168.31.x and root ssh answers" and means the bootloader did
+# not use the new bootcmd/environment, or refused the image.
+stock_answers_again() {
+  [ "$DRY_RUN" = 0 ] || return 1
+  [ -n "$LINK_IFACE" ] || return 1
+  ifconfig "$LINK_IFACE" 2>/dev/null | grep -E 'inet 192\.168\.31\.' >/dev/null 2>&1 || \
+    ip -4 -o addr show "$LINK_IFACE" 2>/dev/null | grep -E '192\.168\.31\.' >/dev/null 2>&1 || return 1
+  "${SSH[@]}" 'cat /proc/uptime >/dev/null 2>&1' >/dev/null 2>&1
 }
 
 # Flashing over Wi-Fi loses the link the moment the unit reboots mid-write, which
@@ -398,9 +484,66 @@ ensure_root_ssh() {
   ok "root SSH is live"
 }
 
-ensure_root_ssh
-note_stock_link      # before the reboot: afterwards $STOCK no longer resolves
-require_wired_link   # a Wi-Fi link dies with the unit, mid-write
+# Active wired interfaces, for the resume probe (macOS first, then Linux).
+wired_ifaces() {
+  case "$(uname -s)" in
+    Darwin)
+      networksetup -listallhardwareports 2>/dev/null | awk '
+        /^Hardware Port:/ { port = substr($0, 16) }
+        /^Device:/ {
+          if (tolower(port) ~ /wi-?fi|airport|bluetooth|thunderbolt bridge/) next
+          print $2
+        }' | while read -r dev; do
+          ifconfig "$dev" 2>/dev/null | grep 'status: active' >/dev/null && echo "$dev"
+        done
+      ;;
+    *)
+      for i in /sys/class/net/*; do
+        [ -d "$i/wireless" ] && continue
+        [ "$(cat "$i/operstate" 2>/dev/null)" = "up" ] || continue
+        basename "$i"
+      done
+      ;;
+  esac
+}
+
+# A previous run can stop after the unit is already in the OpenWrt initramfs:
+# the stock SSH is gone and 192.168.1.1 answers as this model's initramfs.
+# Sets RESUME=1 and LINK_IFACE when that is the case.
+try_resume() {
+  local cand json board rootfs
+  for cand in $(wired_ifaces) none; do
+    if [ "$cand" != none ]; then
+      refresh_dhcp "$cand"
+      add_openwrt_static "$cand" || true
+      LINK_IFACE="$cand"
+      bind_openwrt_iface "$cand"
+    fi
+    json="$("${SSH_NEW[@]}" 'ubus call system board' 2>/dev/null)" || continue
+    [ -n "$json" ] || continue
+    board="$(printf '%s\n' "$json" | sed -n 's/.*"board_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+    rootfs="$(printf '%s\n' "$json" | sed -n 's/.*"rootfs_type": *"\([^"]*\)".*/\1/p' | head -n1)"
+    case "$board" in *"jidu$MODEL"*) ;; *) continue ;; esac
+    case "$rootfs" in
+      initramfs|tmpfs) RESUME=1; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+RESUME=0
+if [ "$DRY_RUN" = 0 ] && ! "${SSH[@]}" 'true' 2>/dev/null; then
+  if try_resume; then
+    ok "the unit is already in its OpenWrt initramfs at $OPENWRT - resuming at the sysupgrade step"
+  fi
+fi
+
+if [ "$RESUME" = 0 ]; then
+  ensure_root_ssh
+  note_stock_link      # before the reboot: afterwards $STOCK no longer resolves
+  require_wired_link   # a Wi-Fi link dies with the unit, mid-write
+fi
+
 verify_connected_model() {
   local connected aliases
   if [ "$DRY_RUN" = 1 ]; then
@@ -421,21 +564,28 @@ verify_connected_model() {
   ok "connected hardware is $connected"
 }
 
-verify_connected_model
+if [ "$RESUME" = 0 ]; then
+  verify_connected_model
 
-if [ "$DRY_RUN" = 1 ]; then
-  say "would fingerprint the stock router's MFG partition"
-  STOCK_MFG_HASH=dry-run
+  if [ "$DRY_RUN" = 1 ]; then
+    say "would fingerprint the stock router's MFG partition"
+    STOCK_MFG_HASH=dry-run
+  else
+    say "fingerprinting the stock router"
+    STOCK_MFG_HASH="$("${SSH[@]}" "$MFG_ID_CMD" 2>"$SSH_ERR")" \
+      || die "could not hash the stock MFG partition; refusing to flash without device continuity"
+    STOCK_MFG_HASH="$(printf '%s' "$STOCK_MFG_HASH" | tr -d '\r\n')"
+    valid_mfg_hash "$STOCK_MFG_HASH" \
+      || die "stock router returned an invalid MFG fingerprint; refusing to flash"
+    ok "captured the stock router identity"
+  fi
 else
-  say "fingerprinting the stock router"
-  STOCK_MFG_HASH="$("${SSH[@]}" "$MFG_ID_CMD" 2>"$SSH_ERR")" \
-    || die "could not hash the stock MFG partition; refusing to flash without device continuity"
-  STOCK_MFG_HASH="$(printf '%s' "$STOCK_MFG_HASH" | tr -d '\r\n')"
-  valid_mfg_hash "$STOCK_MFG_HASH" \
-    || die "stock router returned an invalid MFG fingerprint; refusing to flash"
-  ok "captured the stock router identity"
+  # Resumed from an initramfs: there is no stock hash to compare, so the
+  # identity is the board name already checked by try_resume().
+  STOCK_MFG_HASH=""
 fi
 
+if [ "$RESUME" = 0 ]; then
 ONROUTER="$HERE/onrouter/$MODEL.sh"
 [ -f "$ONROUTER" ] || die "missing $ONROUTER"
 
@@ -457,23 +607,32 @@ else
   say "waiting for OpenWrt on $OPENWRT (up to 3 minutes)"
   sshed=0
   link_noted=0
-  for _ in $(seq 1 40); do
-    if ! stock_link; then
-      if [ "$link_noted" = 0 ]; then
-        say "$LINK_IFACE has no 192.168.1.x address yet - waiting for the unit"
-        link_noted=1
-      fi
-      sleep 5
-      continue
+  for i in $(seq 1 44); do
+    if stock_link; then
+      if "${SSH_NEW[@]}" 'true' 2>"$SSH_ERR"; then sshed=1; break; fi
+    elif [ "$link_noted" = 0 ]; then
+      say "$LINK_IFACE has no 192.168.1.x address yet - waiting for the unit"
+      link_noted=1
     fi
-    if "${SSH_NEW[@]}" 'true' 2>"$SSH_ERR"; then sshed=1; break; fi
+    # The host may still hold its stock-subnet lease: keep asking for DHCP and
+    # fall back to a static 192.168.1.2 on this link so the unit is reachable
+    # even when DHCP or the old lease gets in the way.
+    nudge_openwrt_link "$i"
     sleep 5
   done
   if [ "$sshed" != 1 ]; then
-    bad "no SSH on $OPENWRT after 200s"
+    bad "no SSH on $OPENWRT after ~3.5 minutes"
     [ "$link_noted" = 1 ] && bad \
-      "$LINK_IFACE never renumbered onto 192.168.1.0/24 - is the cable in a LAN port?"
+      "$LINK_IFACE never got onto 192.168.1.0/24 - is the cable in a LAN port?"
     [ -s "$SSH_ERR" ] && bad "last error: $(tail -n 1 "$SSH_ERR")"
+    if stock_answers_again; then
+      bad "the unit is answering on stock firmware at $STOCK again"
+      bad "the bootloader did not use the new bootcmd (or it rejected the image)"
+      bad "fix: re-run this command while the unit is on stock, or use the UART console"
+    elif [ "$DRY_RUN" = 0 ]; then
+      bad "the unit did not come up on the network in either subnet"
+      bad "recovery is UART + TFTP: docs/models/JIDU6111.md, RUNBOOK-JIDU6111.md"
+    fi
     die "the unit may need UART recovery: docs/models/ and firmware/README.md"
   fi
   ok "initramfs is up"
@@ -483,10 +642,13 @@ else
   INITRAMFS_MFG_HASH="$(printf '%s' "$INITRAMFS_MFG_HASH" | tr -d '\r\n')"
   valid_mfg_hash "$INITRAMFS_MFG_HASH" \
     || die "OpenWrt initramfs returned an invalid MFG fingerprint"
-  [ "$INITRAMFS_MFG_HASH" = "$STOCK_MFG_HASH" ] \
-    || die "OpenWrt at $OPENWRT is a different router; refusing to upload sysupgrade"
+  if [ -n "$STOCK_MFG_HASH" ]; then
+    [ "$INITRAMFS_MFG_HASH" = "$STOCK_MFG_HASH" ] \
+      || die "OpenWrt at $OPENWRT is a different router; refusing to upload sysupgrade"
+  fi
   ok "initramfs belongs to the validated router"
 fi
+fi   # end RESUME = 0 (stock stage)
 
 say "uploading the permanent sysupgrade"
 run_must "uploading the sysupgrade" \
@@ -504,24 +666,29 @@ if [ "$DRY_RUN" = 1 ]; then
 else
   say "waiting for permanent OpenWrt on $OPENWRT (up to 3 minutes)"
   permanent=0
-  for _ in $(seq 1 40); do
+  for i in $(seq 1 44); do
     # If we briefly reconnect to the initramfs before it goes down, do not pin
     # that host key for the next boot. The MFG hash is the continuity check.
     : > "$FINAL_KNOWN_HOSTS"
-    stock_link || { sleep 5; continue; }
-    FINAL_MFG_HASH="$("${SSH_FINAL[@]}" "$MFG_ID_CMD" 2>"$SSH_ERR")" || {
-      sleep 5
-      continue
-    }
-    FINAL_MFG_HASH="$(printf '%s' "$FINAL_MFG_HASH" | tr -d '\r\n')"
-    if valid_mfg_hash "$FINAL_MFG_HASH"; then
-      [ "$FINAL_MFG_HASH" = "$STOCK_MFG_HASH" ] \
-        || die "OpenWrt at $OPENWRT is a different router after sysupgrade"
-      if "${SSH_FINAL[@]}" 'grep -Eq "^overlayfs:/overlay / overlay " /proc/mounts' 2>"$SSH_ERR"; then
-        permanent=1
-        break
+    if stock_link; then
+      FINAL_MFG_HASH="$("${SSH_FINAL[@]}" "$MFG_ID_CMD" 2>"$SSH_ERR")" || {
+        nudge_openwrt_link "$i"
+        sleep 5
+        continue
+      }
+      FINAL_MFG_HASH="$(printf '%s' "$FINAL_MFG_HASH" | tr -d '\r\n')"
+      if valid_mfg_hash "$FINAL_MFG_HASH"; then
+        if [ -n "$STOCK_MFG_HASH" ]; then
+          [ "$FINAL_MFG_HASH" = "$STOCK_MFG_HASH" ] \
+            || die "OpenWrt at $OPENWRT is a different router after sysupgrade"
+        fi
+        if "${SSH_FINAL[@]}" 'grep -Eq "^overlayfs:/overlay / overlay " /proc/mounts' 2>"$SSH_ERR"; then
+          permanent=1
+          break
+        fi
       fi
     fi
+    nudge_openwrt_link "$i"
     sleep 5
   done
   [ "$permanent" = 1 ] \
