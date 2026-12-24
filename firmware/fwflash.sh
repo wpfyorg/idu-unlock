@@ -284,6 +284,12 @@ SCP_NEW=(scp -O -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$OWRT
 SSH_FINAL=(ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$FINAL_KNOWN_HOSTS" \
                -o LogLevel=ERROR -o ConnectTimeout=5 "root@$OPENWRT")
 
+# Unbound definitions kept aside: a probe bound to one interface must not leak
+# its binding into the next resume candidate, or into the stock path after it.
+SSH_NEW_BASE=("${SSH_NEW[@]}")
+SCP_NEW_BASE=("${SCP_NEW[@]}")
+SSH_FINAL_BASE=("${SSH_FINAL[@]}")
+
 # 192.168.1.1 is a very common LAN address. If the machine running this script
 # also reaches some other router there (a second unit on the home network, a
 # lab box behind the main gateway), that router answers while the unit we just
@@ -322,10 +328,15 @@ stock_link() {
 # Bind the OpenWrt-side ssh/scp to the interface that carried the stock
 # connection when the local ssh supports it: 192.168.1.1 is a very common LAN
 # address and some other device may sit there on a different interface.
+# Every call rebuilds the arrays from the unbound definition, so passing another
+# interface - or none - replaces the previous choice instead of keeping it.
 bind_openwrt_iface() {
   local iface="$1" n
+  SSH_NEW=("${SSH_NEW_BASE[@]}")
+  SCP_NEW=("${SCP_NEW_BASE[@]}")
+  SSH_FINAL=("${SSH_FINAL_BASE[@]}")
+  OWRT_BOUND=0
   [ -n "$iface" ] || return 0
-  [ "${OWRT_BOUND:-0}" = 1 ] && return 0
   ssh -o "BindInterface=$iface" -G 127.0.0.1 >/dev/null 2>&1 || return 0
   # insert before the host argument (the last element of the ssh arrays)
   n=${#SSH_NEW[@]}
@@ -334,6 +345,7 @@ bind_openwrt_iface() {
   SSH_FINAL=("${SSH_FINAL[@]:0:n-1}" -o "BindInterface=$iface" "${SSH_FINAL[@]:n-1}")
   SCP_NEW+=(-o "BindInterface=$iface")
   OWRT_BOUND=1
+  return 0
 }
 
 # Ask the host to re-run DHCP on an interface.
@@ -516,18 +528,25 @@ try_resume() {
     if [ "$cand" != none ]; then
       refresh_dhcp "$cand"
       add_openwrt_static "$cand" || true
-      LINK_IFACE="$cand"
-      bind_openwrt_iface "$cand"
     fi
+    bind_openwrt_iface "$cand"
     json="$("${SSH_NEW[@]}" 'ubus call system board' 2>/dev/null)" || continue
     [ -n "$json" ] || continue
     board="$(printf '%s\n' "$json" | sed -n 's/.*"board_name": *"\([^"]*\)".*/\1/p' | head -n1)"
     rootfs="$(printf '%s\n' "$json" | sed -n 's/.*"rootfs_type": *"\([^"]*\)".*/\1/p' | head -n1)"
     case "$board" in *"jidu$MODEL"*) ;; *) continue ;; esac
     case "$rootfs" in
-      initramfs|tmpfs) RESUME=1; return 0 ;;
+      initramfs|tmpfs)
+        # commit the candidate only now that it answered as this model
+        LINK_IFACE=""
+        [ "$cand" != none ] && LINK_IFACE="$cand"
+        RESUME=1
+        return 0 ;;
     esac
   done
+  # no candidate matched: leave no interface or binding behind, so the
+  # stock-route discovery (note_stock_link / require_wired_link) starts clean
+  bind_openwrt_iface ""
   return 1
 }
 
