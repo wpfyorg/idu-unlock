@@ -313,7 +313,9 @@ class FlashScriptTest(unittest.TestCase):
                 self.assertIn("/tmp/deviceModel", body)
                 self.assertIn("aliases", body)
                 self.assertIn("but the selected image set is", body)
-        self.assertLess(sh.index("\nverify_connected_model\n"), sh.index("uploading the factory image"))
+        # the call now sits inside the non-resume (stock) branch; the resumed
+        # initramfs path was already matched by try_resume()'s board check
+        self.assertLess(sh.index("\n  verify_connected_model\n"), sh.index("uploading the factory image"))
         self.assertLess(ps.index("but the selected image set is"), ps.index("uploading the factory image"))
 
     @unittest.skipIf(os.name == "nt", "Bash integration requires a POSIX host")

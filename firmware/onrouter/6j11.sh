@@ -56,6 +56,7 @@ echo "[+] updating the U-Boot environment"
 fw_setenv mtdids 'nand0=nand0'
 fw_setenv mtdparts "mtdparts=nand0:${SIZ}@${OFF}(${IDLE})"
 fw_setenv bootcmd "ubi detach; ubi part ${IDLE}; ubi read 0x46000000 kernel; bootm 0x46000000"
+fw_printenv 2>/dev/null | grep -E '^(mtdids|mtdparts|bootcmd)=' || true
 
 echo "[+] success, rebooting in 3 seconds"
 sleep 3
